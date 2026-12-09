@@ -132,39 +132,54 @@ export async function addSku(data: {
     priceD: number;
   }[];
   initialStock: Record<number, number[]>; // warehouseId -> qty per category index
+  stockWarehouseIds?: number[];
 }) {
   await requireAdmin();
-  const [sku] = await db.insert(skus).values({ name: data.name, brand: data.brand }).returning();
-  const whList = await db.select().from(warehouses);
+  const name = data.name.trim();
+  const brand = data.brand.trim();
+  if (!name || !brand) throw new Error("SKU name and brand are required.");
+  const categories = data.categories.filter((c) => c.label.trim());
+  if (categories.length === 0) throw new Error("Add at least one size range.");
 
-  for (let i = 0; i < data.categories.length; i++) {
-    const cat = data.categories[i];
-    const [inserted] = await db
-      .insert(skuCategories)
-      .values({
-        skuId: sku.id,
-        label: cat.label,
-        colour: cat.colour?.trim() || "",
-        remarks: cat.remarks?.trim() || "",
-        pairsPerCarton: cat.pairsPerCarton || 0,
-        priceA: cat.priceA,
-        priceB: cat.priceB,
-        priceC: cat.priceC,
-        priceD: cat.priceD,
-      })
-      .returning();
+  await db.transaction(async (tx) => {
+    const [sku] = await tx.insert(skus).values({ name, brand }).returning();
+    const whList = await tx.select().from(warehouses);
+    const targeted = new Set(
+      (data.stockWarehouseIds && data.stockWarehouseIds.length > 0
+        ? data.stockWarehouseIds
+        : Object.keys(data.initialStock).map(Number)
+      ).filter((id) => whList.some((w) => w.id === id))
+    );
+
+    for (let i = 0; i < categories.length; i++) {
+      const cat = categories[i];
+      const [inserted] = await tx
+        .insert(skuCategories)
+        .values({
+          skuId: sku.id,
+          label: formatSizeRange(cat.label),
+          colour: cat.colour?.trim() || "",
+          remarks: cat.remarks?.trim() || "",
+          pairsPerCarton: cat.pairsPerCarton || 0,
+          priceA: cat.priceA || 0,
+          priceB: cat.priceB || 0,
+          priceC: cat.priceC || 0,
+          priceD: cat.priceD || 0,
+        })
+        .returning();
 
       const stockRows = whList
         .map((w) => ({
           skuCategoryId: inserted.id,
           warehouseId: w.id,
-          qty: data.initialStock[w.id]?.[i] ?? 0,
+          qty: Math.max(0, Math.round(Number(data.initialStock[w.id]?.[i]) || 0)),
         }))
-        .filter((r) => r.qty > 0);
+        .filter((r) => r.qty > 0 || targeted.has(r.warehouseId));
       if (stockRows.length > 0) {
-        await db.insert(stock).values(stockRows);
+        await tx.insert(stock).values(stockRows);
       }
-  }
+    }
+  });
   revalidatePath("/");
 }
 
@@ -352,23 +367,86 @@ export async function updateSkuDetails(data: {
   id: number;
   name: string;
   brand: string;
-  categories: { id: number; label: string; colour: string; remarks: string }[];
+  categories: {
+    id?: number;
+    label: string;
+    colour: string;
+    remarks: string;
+    pairsPerCarton?: number;
+    priceA?: number;
+    priceB?: number;
+    priceC?: number;
+    priceD?: number;
+  }[];
 }) {
   await requireAdmin();
   const name = data.name.trim();
   const brand = data.brand.trim();
   if (!name || !brand) throw new Error("Article name and company are required.");
-  await db.update(skus).set({ name, brand }).where(eq(skus.id, data.id));
-  for (const cat of data.categories) {
-    await db
-      .update(skuCategories)
-      .set({
+  const incoming = data.categories.filter((c) => c.label.trim());
+  if (incoming.length === 0) throw new Error("Keep at least one size range.");
+
+  await db.transaction(async (tx) => {
+    const [sku] = await tx.select().from(skus).where(eq(skus.id, data.id)).limit(1);
+    if (!sku) throw new Error("Article not found.");
+    await tx.update(skus).set({ name, brand }).where(eq(skus.id, data.id));
+
+    const existing = await tx.select().from(skuCategories).where(eq(skuCategories.skuId, data.id));
+    const keepIds = new Set(incoming.map((c) => c.id).filter((id): id is number => typeof id === "number"));
+    const removed = existing.filter((c) => !keepIds.has(c.id));
+    if (removed.length > 0) {
+      const removedIds = removed.map((c) => c.id);
+      await tx
+        .update(billItems)
+        .set({ skuCategoryId: null })
+        .where(inArray(billItems.skuCategoryId, removedIds));
+      await tx.delete(skuCategories).where(inArray(skuCategories.id, removedIds));
+    }
+
+    const remainingCats = await tx.select().from(skuCategories).where(eq(skuCategories.skuId, data.id));
+    const remainingIds = remainingCats.map((c) => c.id);
+    const presentWh = new Set<number>();
+    if (remainingIds.length > 0) {
+      const rows = await tx
+        .select({ warehouseId: stock.warehouseId })
+        .from(stock)
+        .where(inArray(stock.skuCategoryId, remainingIds));
+      for (const row of rows) presentWh.add(row.warehouseId);
+    }
+
+    for (const cat of incoming) {
+      const payload = {
         label: formatSizeRange(cat.label),
         colour: cat.colour.trim(),
         remarks: cat.remarks.trim(),
-      })
-      .where(and(eq(skuCategories.id, cat.id), eq(skuCategories.skuId, data.id)));
-  }
+        pairsPerCarton: cat.pairsPerCarton || 0,
+        priceA: cat.priceA || 0,
+        priceB: cat.priceB || 0,
+        priceC: cat.priceC || 0,
+        priceD: cat.priceD || 0,
+      };
+      if (cat.id && existing.some((c) => c.id === cat.id)) {
+        await tx
+          .update(skuCategories)
+          .set(payload)
+          .where(and(eq(skuCategories.id, cat.id), eq(skuCategories.skuId, data.id)));
+      } else {
+        const [inserted] = await tx
+          .insert(skuCategories)
+          .values({ skuId: data.id, ...payload })
+          .returning();
+        if (presentWh.size > 0) {
+          await tx.insert(stock).values(
+            [...presentWh].map((warehouseId) => ({
+              skuCategoryId: inserted.id,
+              warehouseId,
+              qty: 0,
+            }))
+          );
+        }
+      }
+    }
+  });
   revalidatePath("/");
 }
 
@@ -480,15 +558,19 @@ export async function adjustStock(
 // ── Customers ───────────────────────────────────────────
 
 async function syncCustomerCreditToOpenBills() {
-  const allCustomers = await db.select().from(customers);
-  const allBills = await db.select().from(bills);
-  const allPayments = await db.select().from(payments);
-  for (const c of allCustomers) {
-    const remaining = remainingCreditForCustomer(c.id, allBills, allPayments);
-    const next = displayedCustomerCredit(c.creditBalance, remaining);
-    if (next !== c.creditBalance) {
-      await db.update(customers).set({ creditBalance: next }).where(eq(customers.id, c.id));
+  try {
+    const allCustomers = await db.select().from(customers);
+    const allBills = await db.select().from(bills);
+    const allPayments = await db.select().from(payments);
+    for (const c of allCustomers) {
+      const remaining = remainingCreditForCustomer(c.id, allBills, allPayments);
+      const next = displayedCustomerCredit(c.creditBalance, remaining);
+      if (next !== c.creditBalance) {
+        await db.update(customers).set({ creditBalance: next }).where(eq(customers.id, c.id));
+      }
     }
+  } catch {
+    // Keep the home page usable if a ledger row is briefly inconsistent.
   }
 }
 
@@ -625,6 +707,8 @@ export type BillInput = {
   warehouseName: string;
   items: {
     skuCategoryId: number;
+    warehouseId: number;
+    warehouseName: string;
     skuName: string;
     brand: string;
     categoryLabel: string;
@@ -644,15 +728,28 @@ export type BillInput = {
 
 export async function createBill(input: BillInput) {
   await requireAdmin();
-  if (!input.items.length) throw new Error("Add at least one item.");
+  try {
+    if (!input.items.length) return { ok: false as const, error: "Add at least one item." };
 
-  const date = indiaToday();
-  for (const item of input.items) {
-    if (!Number.isFinite(item.qty) || item.qty < 1) {
-      throw new Error("Each line needs at least 1 pair.");
+    const date = indiaToday();
+    for (const item of input.items) {
+      if (!Number.isInteger(item.qty) || item.qty < 1) {
+        return { ok: false as const, error: "Each line needs a whole number of pairs." };
+      }
+      if (!Number.isFinite(item.price) || item.price < 0) {
+        return { ok: false as const, error: "Each line needs a valid price." };
+      }
+      if (!item.warehouseId) {
+        return { ok: false as const, error: "Pick a warehouse for each article on the bill." };
+      }
     }
-  }
-  const bill = await db.transaction(async (tx) => {
+    if (input.claim < 0) return { ok: false as const, error: "Claim cannot be negative." };
+    const maxClaim = Math.max(0, input.subtotal - input.discount);
+    if (input.claim > maxClaim) {
+      return { ok: false as const, error: "Claim cannot be more than the bill subtotal after discount." };
+    }
+
+    const bill = await db.transaction(async (tx) => {
     const [customer] = await tx
       .select()
       .from(customers)
@@ -660,14 +757,7 @@ export async function createBill(input: BillInput) {
       .for("update")
       .limit(1);
     if (!customer) throw new Error("Customer not found.");
-    const claimable = availableClaim(customer.creditBalance);
-    if (input.claim > claimable) {
-      throw new Error(
-        input.claim > 0 && claimable <= 0
-          ? "Claim needs existing credit or advance on this customer."
-          : `Claim cannot exceed ₹${claimable.toLocaleString("en-IN")} on this customer's ledger.`
-      );
-    }
+    const appliedToLedger = Math.min(Math.max(0, input.claim), availableClaim(customer.creditBalance));
     const creditDelta = creditChangeFromBill(input.balance, input.claim, customer.creditBalance);
     const claimRemark = (input.claimRemark || "").trim();
 
@@ -681,15 +771,15 @@ export async function createBill(input: BillInput) {
         customerType: input.customerType,
         warehouseId: input.warehouseId,
         warehouseName: input.warehouseName,
-        subtotal: input.subtotal,
-        discount: input.discount,
-        claim: input.claim,
+        subtotal: Math.round(input.subtotal),
+        discount: Math.round(input.discount),
+        claim: Math.round(input.claim),
         claimRemark,
         creditDelta,
-        total: input.total,
-        paidCash: input.paidCash,
-        paidOnline: input.paidOnline,
-        balance: input.balance,
+        total: Math.round(input.total),
+        paidCash: Math.round(input.paidCash),
+        paidOnline: Math.round(input.paidOnline),
+        balance: Math.round(input.balance),
         status: "active",
         dispatchStatus: "pending",
       })
@@ -702,12 +792,14 @@ export async function createBill(input: BillInput) {
       input.items.map((it) => ({
         billId: inserted.id,
         skuCategoryId: it.skuCategoryId,
+        warehouseId: it.warehouseId,
+        warehouseName: it.warehouseName,
         skuName: it.skuName,
         brand: it.brand,
         categoryLabel: it.categoryLabel,
         qty: it.qty,
         price: it.price,
-        subtotal: it.subtotal,
+        subtotal: Math.round(it.subtotal),
       }))
     );
 
@@ -718,13 +810,13 @@ export async function createBill(input: BillInput) {
         .where(
           and(
             eq(stock.skuCategoryId, item.skuCategoryId),
-            eq(stock.warehouseId, input.warehouseId),
+            eq(stock.warehouseId, item.warehouseId),
             sql`${stock.qty} >= ${item.qty}`
           )
         )
         .returning();
       if (!row) {
-        throw new Error(`Not enough stock for ${item.brand} ${item.skuName}.`);
+        throw new Error(`Not enough stock for ${item.brand} ${item.skuName} at ${item.warehouseName}.`);
       }
     }
 
@@ -756,12 +848,12 @@ export async function createBill(input: BillInput) {
         note: `Bill ${invoiceNo}`,
       });
     }
-    if (input.claim > 0) {
+    if (appliedToLedger > 0) {
       paymentRows.push({
         customerId: input.customerId,
         billId: inserted.id,
         date,
-        amount: input.claim,
+        amount: appliedToLedger,
         method: "Claim",
         note: claimRemark
           ? `Applied to Bill ${invoiceNo} · ${claimRemark}`
@@ -775,8 +867,12 @@ export async function createBill(input: BillInput) {
     return { ...inserted, invoiceNo };
   });
 
-  revalidatePath("/");
-  return { ...bill, items: input.items };
+    revalidatePath("/");
+    return { ok: true as const, bill: { ...bill, items: input.items } };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Could not save the bill.";
+    return { ok: false as const, error: message };
+  }
 }
 
 export async function voidBill(billId: number) {
@@ -793,14 +889,15 @@ export async function voidBill(billId: number) {
 
     const items = await tx.select().from(billItems).where(eq(billItems.billId, billId));
     for (const item of items) {
-      if (!item.skuCategoryId || !bill.warehouseId) continue;
+      const restoreWhId = item.warehouseId ?? bill.warehouseId;
+      if (!item.skuCategoryId || !restoreWhId) continue;
       const [row] = await tx
         .select()
         .from(stock)
         .where(
           and(
             eq(stock.skuCategoryId, item.skuCategoryId),
-            eq(stock.warehouseId, bill.warehouseId)
+            eq(stock.warehouseId, restoreWhId)
           )
         )
         .limit(1);

@@ -266,8 +266,35 @@ html.dark ::-webkit-scrollbar-thumb:hover { background: #64748B; }
   color: var(--text-muted);
 }
 
+@media screen {
+  body > .print-area {
+    display: none !important;
+  }
+}
+
 @media print {
-  body { background: white; }
-  .no-print { display: none !important; }
-  .print-area { display: block !important; }
+  @page {
+    size: auto;
+    margin: 12mm;
+  }
+  html,
+  body {
+    background: #fff !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+  }
+  /* Only the portaled receipt prints — one copy, one page. */
+  body > *:not(.print-area) {
+    display: none !important;
+  }
+  body > .print-area {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    max-width: 460px;
+    margin: 0 auto;
+    background: #fff !important;
+    color: #1c2333 !important;
+  }
 }

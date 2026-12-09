@@ -35,11 +35,12 @@ test("customer outstanding is the sum of remaining bills", () => {
   assert.equal(displayedCustomerCredit(4650, 4500), 4500);
 });
 
-test("unpaid balance becomes credit; claim uses outstanding credit or advance", () => {
+test("unpaid balance becomes credit; a claim with no ledger is bill-only", () => {
   assert.equal(creditChangeFromBill(500, 0, 0), 500);
   assert.equal(creditChangeFromBill(0, 200, -200), 200);
   assert.equal(creditChangeFromBill(800, 200, -200), 1000);
   assert.equal(creditChangeFromBill(800, 200, 0), 800);
+  assert.equal(creditChangeFromBill(19000, 200, 0), 19000);
   assert.equal(creditChangeFromBill(2000, 1000, 5000), 1000);
   assert.equal(creditChangeFromBill(0, 1000, 5000), -1000);
 });

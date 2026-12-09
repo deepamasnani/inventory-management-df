@@ -5,7 +5,7 @@ import { Search, Plus, IndianRupee, Trash2, Folder, FolderOpen, ChevronRight, Fi
 import { Card, Label } from "./ui/Card";
 import { ModalShell } from "./ui/ModalShell";
 import { ConfirmDialog } from "./ui/ConfirmDialog";
-import { CUSTOMER_TYPES, cartonCount, formatCartons, formatSizeRange, isShopLocation, pairsFromCartons, skuPresentInWarehouse, skuSearchHaystack, warehouseCountLabel, warehousesForInventoryMode } from "@/lib/constants";
+import { CUSTOMER_TYPES, cartonCount, formatCartons, formatSizeRange, inr, isShopLocation, pairsFromCartons, skuPresentInWarehouse, skuSearchHaystack, warehouseCountLabel, warehouseLabel, warehousesForInventoryMode } from "@/lib/constants";
 import { adjustStock, addSku, importInventoryRows, updateSkuPrices, updatePairsPerCarton, deleteBrandFolder, deleteSku, removeSkuFromWarehouse, removeBrandFromWarehouse, updateSkuDetails, transferStock } from "@/lib/actions";
 import type { SkuWithDetails } from "@/lib/actions";
 import { parseInventoryWorkbook } from "@/lib/parse-inventory-xlsx";
@@ -59,17 +59,23 @@ function StockCell({
       }}
       className="border rounded-xl px-3 py-1.5 font-semibold min-w-[44px]"
       style={
-        qty < 8
+        qty <= 0
           ? {
               background: "color-mix(in srgb, #E05A5A 16%, var(--surface))",
               color: "#E05A5A",
               borderColor: "color-mix(in srgb, #E05A5A 35%, var(--border))",
             }
-          : {
-              background: "var(--surface-soft)",
-              color: "var(--text)",
-              borderColor: "var(--border-strong)",
-            }
+          : qty < 8
+            ? {
+                background: "color-mix(in srgb, #E07A3A 16%, var(--surface))",
+                color: "#C77C2C",
+                borderColor: "color-mix(in srgb, #E07A3A 35%, var(--border))",
+              }
+            : {
+                background: "var(--surface-soft)",
+                color: "var(--text)",
+                borderColor: "var(--border-strong)",
+              }
       }
     >
       {qty}
@@ -306,15 +312,23 @@ export default function InventoryTab({
 
   function handleAdjust(catId: number, newQty: number) {
     startTransition(async () => {
-      await adjustStock(catId, effectiveWhId, newQty);
-      toast("Stock updated");
+      try {
+        await adjustStock(catId, effectiveWhId, Math.max(0, newQty));
+        toast("Stock updated");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : "Could not update stock.", "error");
+      }
     });
   }
 
   function handlePpc(catId: number, ppc: number) {
     startTransition(async () => {
-      await updatePairsPerCarton(catId, ppc);
-      toast("Items per carton updated");
+      try {
+        await updatePairsPerCarton(catId, ppc);
+        toast("Items per carton updated");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : "Could not update items per carton.", "error");
+      }
     });
   }
 
@@ -401,7 +415,7 @@ export default function InventoryTab({
         {selectedCounts
           ? `${warehouseCountLabel(selectedCounts.skuCount, selectedCounts.pairs)} in this ${mode === "shop" ? "shop" : "godown"}. `
           : null}
-        Cartons = pairs ÷ pairs per carton. A value like 3.8 means the 4th carton is not full.
+        Cartons = full cartons + leftover pairs (150 pairs at 72/carton is 2 + 6). Zero stock is shown in red.
       </div>
 
       {brandNames.length === 0 ? (
@@ -485,6 +499,13 @@ export default function InventoryTab({
                         <div className="min-w-[140px]">
                           <div className="text-[11px] themed-muted mb-0.5">Article</div>
                           <div className="font-semibold themed-title">{s.name}</div>
+                          <div className="text-[11px] themed-muted mt-0.5">
+                            {s.brand} ·{" "}
+                            {s.categories
+                              .filter((c) => s.stock[effectiveWhId]?.[c.id] !== undefined)
+                              .reduce((n, c) => n + (s.stock[effectiveWhId]?.[c.id] ?? 0), 0)}{" "}
+                            pairs
+                          </div>
                         </div>
                         <div className="flex-1 min-w-[240px] overflow-x-auto">
                           <table className="w-full text-left">
@@ -497,9 +518,12 @@ export default function InventoryTab({
                                 <th className="font-semibold pb-1 pr-3 text-center" title="How many pairs fit in one carton">
                                   /carton
                                 </th>
-                                <th className="font-semibold pb-1 pr-3 text-center" title="Pairs ÷ items per carton">
+                                <th className="font-semibold pb-1 pr-3 text-center" title="Full cartons + leftover pairs">
                                   Cartons
                                 </th>
+                                {CUSTOMER_TYPES.map((t) => (
+                                  <th key={t.id} className="font-semibold pb-1 pr-3 text-center">{t.id}</th>
+                                ))}
                               </tr>
                             </thead>
                             <tbody>
@@ -533,6 +557,11 @@ export default function InventoryTab({
                                         onSave={(v) => handleAdjust(c.id, v)}
                                       />
                                     </td>
+                                    {(["A", "B", "C", "D"] as const).map((t) => (
+                                      <td key={t} className="py-1 pr-3 text-center text-[11px] font-mono themed-muted whitespace-nowrap">
+                                        {c.prices[t] ? inr(c.prices[t]) : "—"}
+                                      </td>
+                                    ))}
                                   </tr>
                                 );
                               })}
@@ -580,7 +609,7 @@ export default function InventoryTab({
 
       {showAdd && (
         <AddSkuModal
-          warehouses={viewWarehouses}
+          warehouses={warehouses}
           onClose={() => setShowAdd(false)}
         />
       )}
@@ -742,22 +771,32 @@ function AddSkuModal({
     }));
 
     if (!applyAll && stockWhId === "") {
-      toast("Pick a warehouse for opening stock");
+      toast("Pick a warehouse for opening stock", "error");
       return;
     }
+
+    const stockWarehouseIds = applyAll
+      ? warehouses.map((w) => w.id)
+      : stockWhId === ""
+        ? []
+        : [stockWhId];
 
     const initialStock: Record<number, number[]> = {};
     warehouses.forEach((w) => {
       initialStock[w.id] = named.map((s) => {
-        const qty = Number(s.qty) || 0;
-        return w.id === stockWhId || applyAll ? qty : 0;
+        const qty = Math.max(0, Math.round(Number(s.qty) || 0));
+        return stockWarehouseIds.includes(w.id) ? qty : 0;
       });
     });
 
     startTransition(async () => {
-      await addSku({ name: name.trim(), brand: brand.trim(), categories, initialStock });
-      toast(`SKU "${name.trim()}" added successfully`);
-      onClose();
+      try {
+        await addSku({ name: name.trim(), brand: brand.trim(), categories, initialStock, stockWarehouseIds });
+        toast(`SKU "${name.trim()}" added successfully`);
+        onClose();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : "Could not add SKU.", "error");
+      }
     });
   }
 
@@ -778,7 +817,7 @@ function AddSkuModal({
       <table className="w-full border-collapse mt-1.5">
         <thead>
           <tr>
-            <th className="text-left text-[11px] uppercase themed-muted p-2">Range</th>
+            <th className="text-left text-[11px] uppercase themed-muted p-2">Name</th>
             <th className="text-left text-[11px] uppercase themed-muted p-2">Colour</th>
             <th className="text-left text-[11px] uppercase themed-muted p-2">Remarks</th>
             <th className="text-center text-[11px] uppercase themed-muted p-2">Items/carton</th>
@@ -866,7 +905,7 @@ function AddSkuModal({
           disabled={applyAll}
         >
           <option value="">Select warehouse…</option>
-          {warehouses.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+          {warehouses.map((w) => <option key={w.id} value={w.id}>{warehouseLabel(w)}</option>)}
         </select>
         {warehouses.length > 1 && (
         <label className="flex items-center gap-1.5 text-xs themed-muted">
@@ -924,7 +963,7 @@ function AddSkuModal({
 
       <div className="flex justify-end gap-2 mt-4">
         <button className="btn" onClick={onClose}>Cancel</button>
-        <button className="btn btn-primary" onClick={submit} disabled={pending}>Add SKU</button>
+        <button className="btn btn-primary" onClick={submit} disabled={pending}>{pending ? "Adding…" : "Add SKU"}</button>
       </div>
     </ModalShell>
   );
@@ -1154,14 +1193,21 @@ function EditSkuModal({
   sku: SkuWithDetails;
   onClose: () => void;
 }) {
+  const nextKey = useRef(-1);
   const [name, setName] = useState(sku.name);
   const [brand, setBrand] = useState(sku.brand);
   const [cats, setCats] = useState(() =>
     sku.categories.map((c) => ({
-      id: c.id,
+      key: c.id,
+      id: c.id as number | undefined,
       label: c.label,
       colour: c.colour,
       remarks: c.remarks,
+      ppc: c.pairsPerCarton ? String(c.pairsPerCarton) : "",
+      A: c.prices.A ? String(c.prices.A) : "",
+      B: c.prices.B ? String(c.prices.B) : "",
+      C: c.prices.C ? String(c.prices.C) : "",
+      D: c.prices.D ? String(c.prices.D) : "",
     }))
   );
   const [pending, startTransition] = useTransition();
@@ -1172,9 +1218,29 @@ function EditSkuModal({
       toast("Company and article are required", "error");
       return;
     }
+    const named = cats.filter((c) => c.label.trim());
+    if (named.length === 0) {
+      toast("Keep at least one size range", "error");
+      return;
+    }
     startTransition(async () => {
       try {
-        await updateSkuDetails({ id: sku.id, name, brand, categories: cats });
+        await updateSkuDetails({
+          id: sku.id,
+          name,
+          brand,
+          categories: named.map((c) => ({
+            id: c.id,
+            label: c.label,
+            colour: c.colour,
+            remarks: c.remarks,
+            pairsPerCarton: Number(c.ppc) || 0,
+            priceA: Number(c.A) || 0,
+            priceB: Number(c.B) || 0,
+            priceC: Number(c.C) || 0,
+            priceD: Number(c.D) || 0,
+          })),
+        });
         toast("Article updated");
         onClose();
       } catch (err) {
@@ -1187,32 +1253,37 @@ function EditSkuModal({
     <ModalShell title="Edit article" onClose={onClose} wide>
       <div className="flex gap-2.5 mb-3">
         <div className="flex-1">
-          <Label>Article</Label>
+          <Label>SKU name</Label>
           <input className="field" value={name} onChange={(e) => setName(e.target.value)} />
         </div>
         <div className="flex-1">
-          <Label>Company</Label>
+          <Label>Brand</Label>
           <input className="field" value={brand} onChange={(e) => setBrand(e.target.value)} />
         </div>
       </div>
-      <Label>Size ranges</Label>
+      <Label>Size ranges (prices optional)</Label>
       <table className="w-full border-collapse mt-1.5">
         <thead>
           <tr>
-            <th className="text-left text-[11px] uppercase themed-muted p-2">Range</th>
+            <th className="text-left text-[11px] uppercase themed-muted p-2">Name</th>
             <th className="text-left text-[11px] uppercase themed-muted p-2">Colour</th>
             <th className="text-left text-[11px] uppercase themed-muted p-2">Remarks</th>
+            <th className="text-center text-[11px] uppercase themed-muted p-2">Items/carton</th>
+            {CUSTOMER_TYPES.map((t) => (
+              <th key={t.id} className="text-center text-[11px] uppercase themed-muted p-2">{t.id}</th>
+            ))}
+            <th className="w-10" />
           </tr>
         </thead>
         <tbody>
           {cats.map((c) => (
-            <tr key={c.id}>
+            <tr key={c.key}>
               <td className="p-1.5" style={{ borderBottom: "1px solid var(--border)" }}>
                 <input
                   className="field text-sm"
                   value={c.label}
                   onChange={(e) =>
-                    setCats((prev) => prev.map((row) => (row.id === c.id ? { ...row, label: e.target.value } : row)))
+                    setCats((prev) => prev.map((row) => (row.key === c.key ? { ...row, label: e.target.value } : row)))
                   }
                 />
               </td>
@@ -1221,7 +1292,7 @@ function EditSkuModal({
                   className="field text-sm"
                   value={c.colour}
                   onChange={(e) =>
-                    setCats((prev) => prev.map((row) => (row.id === c.id ? { ...row, colour: e.target.value } : row)))
+                    setCats((prev) => prev.map((row) => (row.key === c.key ? { ...row, colour: e.target.value } : row)))
                   }
                 />
               </td>
@@ -1230,17 +1301,65 @@ function EditSkuModal({
                   className="field text-sm"
                   value={c.remarks}
                   onChange={(e) =>
-                    setCats((prev) => prev.map((row) => (row.id === c.id ? { ...row, remarks: e.target.value } : row)))
+                    setCats((prev) => prev.map((row) => (row.key === c.key ? { ...row, remarks: e.target.value } : row)))
                   }
                 />
+              </td>
+              <td className="p-1.5" style={{ borderBottom: "1px solid var(--border)" }}>
+                <input
+                  className="field text-center font-mono"
+                  type="number"
+                  step="0.1"
+                  value={c.ppc}
+                  onChange={(e) =>
+                    setCats((prev) => prev.map((row) => (row.key === c.key ? { ...row, ppc: e.target.value } : row)))
+                  }
+                />
+              </td>
+              {(["A", "B", "C", "D"] as const).map((t) => (
+                <td key={t} className="p-1.5" style={{ borderBottom: "1px solid var(--border)" }}>
+                  <input
+                    className="field text-center font-mono"
+                    type="number"
+                    value={c[t]}
+                    placeholder="—"
+                    onChange={(e) =>
+                      setCats((prev) => prev.map((row) => (row.key === c.key ? { ...row, [t]: e.target.value } : row)))
+                    }
+                  />
+                </td>
+              ))}
+              <td className="p-1.5 text-right" style={{ borderBottom: "1px solid var(--border)" }}>
+                <button
+                  type="button"
+                  className="w-8 h-8 rounded-lg border-none flex items-center justify-center"
+                  style={{ background: "color-mix(in srgb, #E05A5A 14%, var(--surface))", color: "#E05A5A" }}
+                  title="Remove size range"
+                  onClick={() => setCats((prev) => prev.filter((row) => row.key !== c.key))}
+                >
+                  <Trash2 size={14} />
+                </button>
               </td>
             </tr>
           ))}
         </tbody>
       </table>
+      <button
+        type="button"
+        className="btn text-xs mt-2"
+        onClick={() => {
+          const key = nextKey.current--;
+          setCats((prev) => [
+            ...prev,
+            { key, id: undefined, label: "", colour: "", remarks: "", ppc: "", A: "", B: "", C: "", D: "" },
+          ]);
+        }}
+      >
+        <Plus size={13} className="inline -mt-0.5" /> Add size range
+      </button>
       <div className="flex justify-end gap-2 mt-4">
         <button className="btn" onClick={onClose}>Cancel</button>
-        <button className="btn btn-primary" onClick={submit} disabled={pending}>Save article</button>
+        <button className="btn btn-primary" onClick={submit} disabled={pending}>{pending ? "Saving…" : "Save article"}</button>
       </div>
     </ModalShell>
   );
@@ -1268,16 +1387,33 @@ function TransferModal({
   const { toast } = useToast();
 
   function submit() {
+    if (fromId === toId) {
+      toast("Pick two different warehouses.", "error");
+      return;
+    }
     const moves = sku.categories
-      .map((c) => ({ skuCategoryId: c.id, qty: Number(qtys[c.id]) || 0 }))
+      .map((c) => {
+        const qty = Math.round(Number(qtys[c.id]) || 0);
+        const avail = sku.stock[fromId]?.[c.id] ?? 0;
+        return { skuCategoryId: c.id, qty, avail, label: [c.label, c.colour].filter(Boolean).join(" · ") };
+      })
       .filter((m) => m.qty > 0);
     if (moves.length === 0) {
       toast("Enter pairs to move", "error");
       return;
     }
+    const over = moves.find((m) => m.qty > m.avail);
+    if (over) {
+      toast(`${over.label} has only ${over.avail} pairs here.`, "error");
+      return;
+    }
     startTransition(async () => {
       try {
-        await transferStock(fromId, toId, moves);
+        await transferStock(
+          fromId,
+          toId,
+          moves.map((m) => ({ skuCategoryId: m.skuCategoryId, qty: m.qty }))
+        );
         toast("Stock transferred");
         onClose();
       } catch (err) {
@@ -1330,13 +1466,16 @@ function TransferModal({
                 value={qtys[c.id] || ""}
                 onChange={(e) => setQtys((p) => ({ ...p, [c.id]: e.target.value }))}
               />
+              {Number(qtys[c.id]) > avail && (
+                <div className="text-[11px] text-red-500 mt-0.5">Only {avail} pairs available.</div>
+              )}
             </div>
           );
         })}
       </div>
       <div className="flex justify-end gap-2 mt-4">
         <button className="btn" onClick={onClose}>Cancel</button>
-        <button className="btn btn-primary" onClick={submit} disabled={pending}>Transfer</button>
+        <button className="btn btn-primary" onClick={submit} disabled={pending}>{pending ? "Transferring…" : "Transfer"}</button>
       </div>
     </ModalShell>
   );

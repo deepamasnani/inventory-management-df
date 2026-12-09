@@ -69,7 +69,7 @@ export function availableAdvance(creditBalance: number) {
   return creditBalance < 0 ? -creditBalance : 0;
 }
 
-/** How much claim can come off this customer: outstanding credit or advance. */
+/** How much of a claim can also come off the customer's ledger (credit or advance). */
 export function availableClaim(creditBalance: number) {
   return Math.abs(creditBalance);
 }

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import * as XLSX from "xlsx";
 import {
   cartonCount,
+  cartonParts,
   billSearchHaystack,
   customerSearchHaystack,
   formatCartons,
@@ -12,6 +13,8 @@ import {
   pairsFromCartons,
   skuPresentInWarehouse,
   skuSearchHaystack,
+  skuStockByWarehouse,
+  skuTotalPairs,
   warehousesForInventoryMode,
 } from "./constants";
 import { parseInventoryWorkbook } from "./parse-inventory-xlsx";
@@ -29,11 +32,16 @@ test("a single size stays a single size", () => {
   assert.equal(formatSizeRange(String(5)), "5");
 });
 
-test("3.8 cartons means a partial 4th carton", () => {
+test("cartons keep leftover pairs instead of rounding them away", () => {
   assert.equal(cartonCount(274, 72), 3.8);
-  assert.equal(formatCartons(274, 72), "3.8");
+  assert.deepEqual(cartonParts(144, 72), { full: 2, remainder: 0 });
+  assert.deepEqual(cartonParts(150, 72), { full: 2, remainder: 6 });
+  assert.deepEqual(cartonParts(274, 72), { full: 3, remainder: 58 });
   assert.equal(formatCartons(144, 72), "2");
+  assert.equal(formatCartons(150, 72), "2 + 6");
+  assert.equal(formatCartons(274, 72), "3 + 58");
   assert.equal(formatCartons(10, 0), "—");
+  assert.equal(pairsFromCartons(2, 72), 144);
   assert.equal(pairsFromCartons(3.8, 72), 274);
 });
 
@@ -44,6 +52,23 @@ test("a SKU with 0 pairs is still present in that godown", () => {
   };
   assert.equal(skuPresentInWarehouse(sku, 10), true);
   assert.equal(skuPresentInWarehouse(sku, 11), false);
+});
+
+test("overall stock sums every warehouse; breakdown lists only warehouses that have the SKU", () => {
+  const sku = {
+    categories: [{ id: 1 }, { id: 2 }],
+    stock: { 10: { 1: 8, 2: 2 }, 20: { 1: 5 } },
+  };
+  const warehouses = [
+    { id: 10, name: "Godown A" },
+    { id: 20, name: "Shop", kind: "shop" },
+    { id: 30, name: "Empty" },
+  ];
+  assert.equal(skuTotalPairs(sku), 15);
+  const rows = skuStockByWarehouse(sku, warehouses);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].pairs, 10);
+  assert.equal(rows[1].pairs, 5);
 });
 
 test("remarks and colour are searchable", () => {

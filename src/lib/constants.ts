@@ -29,6 +29,14 @@ export function cartonCount(pairs: number, perCarton: number): number | null {
   return Math.round((pairs / perCarton) * 10) / 10;
 }
 
+/** Full cartons plus leftover pairs so remainder is never rounded away. */
+export function cartonParts(pairs: number, perCarton: number): { full: number; remainder: number } | null {
+  if (!perCarton || perCarton <= 0 || !Number.isFinite(pairs)) return null;
+  const full = Math.floor(Math.max(0, pairs) / perCarton);
+  const remainder = Math.round((Math.max(0, pairs) - full * perCarton) * 1000) / 1000;
+  return { full, remainder };
+}
+
 export function pairsFromCartons(cartons: number, perCarton: number): number | null {
   if (!perCarton || perCarton <= 0 || !Number.isFinite(cartons) || cartons < 0) return null;
   return Math.max(0, Math.round(cartons * perCarton));
@@ -53,9 +61,10 @@ export function billSearchHaystack(b: {
 }
 
 export function formatCartons(pairs: number, perCarton: number): string {
-  const n = cartonCount(pairs, perCarton);
-  if (n === null) return "—";
-  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+  const parts = cartonParts(pairs, perCarton);
+  if (!parts) return "—";
+  if (parts.remainder === 0) return String(parts.full);
+  return `${parts.full} + ${parts.remainder}`;
 }
 
 export function skuSearchHaystack(sku: {
@@ -96,6 +105,43 @@ export function skuPresentInWarehouse(
   return sku.categories.some((c) => bag[c.id] !== undefined);
 }
 
+export function skuTotalPairs(sku: {
+  categories: { id: number }[];
+  stock: Record<number, Record<number, number>>;
+}): number {
+  return Object.keys(sku.stock).reduce((sum, id) => sum + skuPairsInWarehouse(sku, Number(id)), 0);
+}
+
+export function skuStockByWarehouse<T extends { id: number; name: string; kind?: string | null }>(
+  sku: {
+    categories: { id: number }[];
+    stock: Record<number, Record<number, number>>;
+  },
+  warehouses: T[]
+) {
+  return warehouses
+    .map((w) => ({
+      ...w,
+      pairs: skuPairsInWarehouse(sku, w.id),
+      present: skuPresentInWarehouse(sku, w.id),
+    }))
+    .filter((w) => w.present);
+}
+
+export function categoryStockByWarehouse<T extends { id: number; name: string; kind?: string | null }>(
+  sku: { stock: Record<number, Record<number, number>> },
+  categoryId: number,
+  warehouses: T[]
+) {
+  return warehouses
+    .map((w) => {
+      const bag = sku.stock[w.id];
+      if (!bag || bag[categoryId] === undefined) return null;
+      return { ...w, qty: bag[categoryId] };
+    })
+    .filter((row): row is T & { qty: number } => row !== null);
+}
+
 export function warehouseCountLabel(skuCount: number, pairs: number): string {
   const skuBit = `${skuCount} SKU${skuCount === 1 ? "" : "s"}`;
   const unitBit = `${pairs.toLocaleString("en-IN")} unit${pairs === 1 ? "" : "s"}`;
@@ -113,6 +159,10 @@ export const WAREHOUSE_KIND_SHOP = "shop";
 
 export function isShopLocation(w: { kind?: string | null }): boolean {
   return (w.kind || WAREHOUSE_KIND_GODOWN) === WAREHOUSE_KIND_SHOP;
+}
+
+export function warehouseLabel(w: { name: string; kind?: string | null }): string {
+  return isShopLocation(w) ? `${w.name} (shop)` : w.name;
 }
 
 export function warehousesForInventoryMode<T extends { kind?: string | null }>(

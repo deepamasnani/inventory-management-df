@@ -4,7 +4,7 @@ import { useState, useEffect, useTransition } from "react";
 import { Search, Plus, Trash2, ShoppingCart } from "lucide-react";
 import { Card, StitchDivider, Label } from "./ui/Card";
 import { Tag } from "./ui/Tag";
-import { CUSTOMER_TYPES, customerSearchHaystack, formatCartons, formatCustomerLabel, inr, isShopLocation, skuPresentInWarehouse, skuSearchHaystack, warehouseCountLabel } from "@/lib/constants";
+import { CUSTOMER_TYPES, categoryStockByWarehouse, customerSearchHaystack, formatCartons, formatCustomerLabel, inr, skuPresentInWarehouse, skuSearchHaystack, skuStockByWarehouse, skuTotalPairs, warehouseLabel } from "@/lib/constants";
 import { addCustomer, createBill, type BillInput, type SkuWithDetails } from "@/lib/actions";
 import { availableClaim } from "@/lib/bill-credit";
 import { useToast } from "./ui/Toast";
@@ -14,6 +14,8 @@ type Customer = { id: number; name: string; type: string; creditBalance: number 
 
 type CartItem = {
   skuCategoryId: number;
+  warehouseId: number;
+  warehouseName: string;
   skuName: string;
   brand: string;
   categoryLabel: string;
@@ -25,7 +27,7 @@ type CartItem = {
 export default function BillingTab({
   skus,
   warehouses,
-  warehouseStats = [],
+  warehouseStats: _warehouseStats = [],
   customers,
   onBillCreated,
 }: {
@@ -35,7 +37,6 @@ export default function BillingTab({
   customers: Customer[];
   onBillCreated: (bill: any) => void;
 }) {
-  const [warehouseId, setWarehouseId] = useState(warehouses[0]?.id);
   const [customerId, setCustomerId] = useState<number | "">("");
   const [customerType, setCustomerType] = useState("A");
   const [newCustomerName, setNewCustomerName] = useState("");
@@ -45,6 +46,7 @@ export default function BillingTab({
   const [activeSku, setActiveSku] = useState<SkuWithDetails | null>(null);
   const [catQty, setCatQty] = useState<Record<number, string>>({});
   const [catPrice, setCatPrice] = useState<Record<number, string>>({});
+  const [catWh, setCatWh] = useState<Record<number, number>>({});
   const [cart, setCart] = useState<CartItem[]>([]);
   const [cash, setCash] = useState("");
   const [online, setOnline] = useState("");
@@ -57,7 +59,6 @@ export default function BillingTab({
   const [pending, startTransition] = useTransition();
   const { toast } = useToast();
 
-  const effectiveWhId = warehouses.some((w) => w.id === warehouseId) ? warehouseId : warehouses[0]?.id;
   const customer = customers.find((c) => c.id === customerId);
   const claimable = customer ? availableClaim(customer.creditBalance) : 0;
   const cq = customerQuery.trim().toLowerCase();
@@ -67,27 +68,35 @@ export default function BillingTab({
     if (customer) setBillType(customer.type);
   }, [customerId]);
 
-  useEffect(() => {
-    setActiveSku((prev) =>
-      prev && skuPresentInWarehouse(prev, effectiveWhId) ? prev : null
-    );
-    setCart([]);
-  }, [effectiveWhId]);
-
-  const inGodown = skus.filter((s) => skuPresentInWarehouse(s, effectiveWhId));
+  const inStock = skus.filter((s) => warehouses.some((w) => skuPresentInWarehouse(s, w.id)));
   const filteredSkus = productQuery.length > 0
-    ? inGodown.filter((s) => skuSearchHaystack(s).includes(productQuery.toLowerCase()))
-    : inGodown;
+    ? inStock.filter((s) => skuSearchHaystack(s).includes(productQuery.toLowerCase()))
+    : inStock;
 
-  function cartQtyFor(skuCatId: number) {
-    return cart.filter((it) => it.skuCategoryId === skuCatId).reduce((a, it) => a + it.qty, 0);
+  function cartQtyFor(skuCatId: number, warehouseId: number) {
+    return cart
+      .filter((it) => it.skuCategoryId === skuCatId && it.warehouseId === warehouseId)
+      .reduce((a, it) => a + it.qty, 0);
+  }
+
+  function defaultWarehouseFor(sku: SkuWithDetails, catId: number) {
+    if (catWh[catId] && sku.stock[catWh[catId]]?.[catId] !== undefined) return catWh[catId];
+    const rows = categoryStockByWarehouse(sku, catId, warehouses);
+    const withStock = [...rows].sort((a, b) => (b.qty - cartQtyFor(catId, b.id)) - (a.qty - cartQtyFor(catId, a.id)));
+    return withStock[0]?.id ?? rows[0]?.id;
   }
 
   function addToCart(sku: SkuWithDetails, cat: SkuWithDetails["categories"][0]) {
     const qty = Number(catQty[cat.id]) || 0;
     if (qty <= 0) return;
-    const stockAvail = sku.stock[effectiveWhId]?.[cat.id] ?? 0;
-    const alreadyIn = cartQtyFor(cat.id);
+    const warehouseId = defaultWarehouseFor(sku, cat.id);
+    const wh = warehouses.find((w) => w.id === warehouseId);
+    if (!warehouseId || !wh) {
+      toast("Pick a warehouse that has this article.", "error");
+      return;
+    }
+    const stockAvail = sku.stock[warehouseId]?.[cat.id] ?? 0;
+    const alreadyIn = cartQtyFor(cat.id, warehouseId);
     const finalQty = Math.min(qty, Math.max(stockAvail - alreadyIn, 0));
     if (finalQty <= 0) return;
     const listed = cat.prices[billType as keyof typeof cat.prices] || 0;
@@ -96,6 +105,8 @@ export default function BillingTab({
       ...prev,
       {
         skuCategoryId: cat.id,
+        warehouseId,
+        warehouseName: warehouseLabel(wh),
         skuName: sku.name,
         brand: sku.brand,
         categoryLabel: [cat.label, cat.colour, cat.remarks].filter(Boolean).join(" · "),
@@ -128,17 +139,17 @@ export default function BillingTab({
 
   function submitBill() {
     if (!customer || cart.length === 0) return;
-    if (claimN > claimable) {
-      toast("Claim cannot exceed this customer's credit or advance.", "error");
+    if (claimN > Math.max(0, subtotal - discountN)) {
+      toast("Claim cannot be more than the bill after discount.", "error");
       return;
     }
-    const wh = warehouses.find((w) => w.id === effectiveWhId);
+    const warehouseNames = [...new Set(cart.map((it) => it.warehouseName))];
     const input: BillInput = {
       customerId: customer.id,
       customerName: customer.name,
       customerType: billType,
-      warehouseId: effectiveWhId,
-      warehouseName: wh?.name || "",
+      warehouseId: cart[0].warehouseId,
+      warehouseName: warehouseNames.join(" · "),
       items: cart,
       subtotal,
       discount: discountN,
@@ -151,8 +162,12 @@ export default function BillingTab({
     };
     startTransition(async () => {
       try {
-        const bill = await createBill(input);
-        onBillCreated(bill);
+        const result = await createBill(input);
+        if (!result.ok) {
+          toast(result.error, "error");
+          return;
+        }
+        onBillCreated(result.bill);
         setCart([]);
         setCash("");
         setOnline("");
@@ -170,21 +185,7 @@ export default function BillingTab({
       {/* Left — product selection */}
       <div>
         <Card>
-          <Label>Warehouse</Label>
-          <select className="field" value={effectiveWhId} onChange={(e) => setWarehouseId(Number(e.target.value))}>
-            {warehouses.map((w) => {
-              const counts = warehouseStats.find((s) => s.id === w.id);
-              return (
-                <option key={w.id} value={w.id}>
-                  {counts
-                    ? `${isShopLocation(w) ? `${w.name} (shop)` : w.name} · ${warehouseCountLabel(counts.skuCount, counts.pairs)}`
-                    : isShopLocation(w) ? `${w.name} (shop)` : w.name}
-                </option>
-              );
-            })}
-          </select>
-
-          <div className="mt-3.5">
+          <div>
             <Label>Customer</Label>
             {!showNewCustomer ? (
               <div className="flex gap-2">
@@ -258,12 +259,12 @@ export default function BillingTab({
           </div>
 
           <div className="mt-3.5 relative">
-            <Label>Search product</Label>
+            <Label>Search article</Label>
             <div className="relative">
               <Search size={14} className="absolute left-3.5 top-1/2 -translate-y-1/2 themed-muted pointer-events-none" />
               <input
                 className="field field-search"
-                placeholder="SKU, brand, colour, remarks…"
+                placeholder="SKU, brand, colour — all warehouses…"
                 value={productQuery}
                 onFocus={() => setProductOpen(true)}
                 onChange={(e) => { setProductQuery(e.target.value); setProductOpen(true); }}
@@ -272,18 +273,25 @@ export default function BillingTab({
             {productOpen && (
               <div className="absolute z-10 top-full left-0 right-0 themed-card border rounded-lg mt-1 max-h-[220px] overflow-y-auto shadow-lg">
                 {filteredSkus.length === 0 && (
-                  <div className="p-2.5 text-sm themed-muted">No stock in this godown.</div>
+                  <div className="p-2.5 text-sm themed-muted">No matching articles.</div>
                 )}
-                {filteredSkus.map((s) => (
+                {filteredSkus.map((s) => {
+                  const byWh = skuStockByWarehouse(s, warehouses);
+                  const total = skuTotalPairs(s);
+                  return (
                   <div
                     key={s.id}
-                    onClick={() => { setActiveSku(s); setProductOpen(false); setProductQuery(""); }}
+                    onClick={() => { setActiveSku(s); setProductOpen(false); setProductQuery(""); setCatWh({}); }}
                     className="p-2 px-3 text-sm cursor-pointer themed-title"
                     style={{ borderBottom: "1px solid var(--border)", background: "transparent" }}
                     onMouseEnter={(e) => (e.currentTarget.style.background = "var(--surface-soft)")}
                     onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
                   >
                     <b>{s.name}</b> <span className="themed-muted">· {s.brand}</span>
+                    <div className="text-[11px] themed-muted font-mono">
+                      {total.toLocaleString("en-IN")} pairs overall
+                      {byWh.length > 0 ? ` · ${byWh.map((w) => `${warehouseLabel(w)} ${w.pairs}`).join(" · ")}` : ""}
+                    </div>
                     {s.categories.some((c) => c.remarks || c.colour) && (
                       <div className="text-[11px] themed-muted truncate">
                         {s.categories
@@ -294,22 +302,35 @@ export default function BillingTab({
                       </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
 
           {activeSku && (
             <div className="mt-3.5 rounded-lg p-3" style={{ border: "1px dashed var(--border-strong)" }}>
-              <div className="font-semibold mb-2 themed-title">
+              <div className="font-semibold mb-1 themed-title">
                 {activeSku.brand} {activeSku.name}{" "}
                 <span className="text-[11px] themed-muted font-mono">· pricing for {billType}</span>
               </div>
+              <div className="text-[11.5px] themed-muted font-mono mb-2">
+                {skuTotalPairs(activeSku).toLocaleString("en-IN")} pairs overall
+                {" · "}
+                {skuStockByWarehouse(activeSku, warehouses)
+                  .map((w) => `${warehouseLabel(w)} ${w.pairs}`)
+                  .join(" · ") || "no warehouse stock"}
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 {activeSku.categories
-                  .filter((c) => activeSku.stock[effectiveWhId]?.[c.id] !== undefined)
+                  .filter((c) => categoryStockByWarehouse(activeSku, c.id, warehouses).length > 0)
                   .map((c) => {
-                  const avail = (activeSku.stock[effectiveWhId]?.[c.id] ?? 0) - cartQtyFor(c.id);
+                  const whRows = categoryStockByWarehouse(activeSku, c.id, warehouses);
+                  const selectedWh = defaultWarehouseFor(activeSku, c.id);
+                  const overall = whRows.reduce((n, w) => n + w.qty, 0);
+                  const avail = selectedWh
+                    ? (activeSku.stock[selectedWh]?.[c.id] ?? 0) - cartQtyFor(c.id, selectedWh)
+                    : 0;
                   const listed = c.prices[billType as keyof typeof c.prices] || 0;
                   return (
                     <div
@@ -320,9 +341,24 @@ export default function BillingTab({
                       <div className="text-xs font-semibold themed-title">{c.label}{c.colour ? ` · ${c.colour}` : ""}</div>
                       {c.remarks ? <div className="text-[11px] themed-muted">{c.remarks}</div> : null}
                       <div className="text-xs themed-muted font-mono">
-                        {avail} pairs
-                        {c.pairsPerCarton > 0 ? ` · ${formatCartons(avail, c.pairsPerCarton)} ctn` : ""}
+                        {overall} pairs overall
+                        {c.pairsPerCarton > 0 ? ` · ${formatCartons(overall, c.pairsPerCarton)} ctn` : ""}
                       </div>
+                      <div className="text-[11px] themed-muted font-mono mt-0.5">
+                        {whRows.map((w) => `${warehouseLabel(w)} ${w.qty}`).join(" · ")}
+                      </div>
+                      <div className="text-[11px] themed-muted mt-1.5">Fulfil from</div>
+                      <select
+                        className="field text-sm p-1 mt-0.5"
+                        value={selectedWh ?? ""}
+                        onChange={(e) => setCatWh((p) => ({ ...p, [c.id]: Number(e.target.value) }))}
+                      >
+                        {whRows.map((w) => (
+                          <option key={w.id} value={w.id}>
+                            {warehouseLabel(w)} · {w.qty - cartQtyFor(c.id, w.id)} left
+                          </option>
+                        ))}
+                      </select>
                       <input
                         className="field text-sm p-1 mt-1.5 font-mono"
                         type="number"
@@ -372,7 +408,7 @@ export default function BillingTab({
             <div className="text-center py-6">
               <ShoppingCart size={28} className="mx-auto themed-muted mb-2" />
               <div className="text-sm themed-muted">Cart is empty</div>
-              <div className="text-xs themed-muted mt-1">Search a product on the left and add sizes to build the bill</div>
+              <div className="text-xs themed-muted mt-1">Search an article, pick the warehouse that has it, then add sizes</div>
             </div>
           ) : (
             <div className="flex flex-col gap-2">
@@ -383,6 +419,7 @@ export default function BillingTab({
                       {it.brand} {it.skuName}{" "}
                       <span className="themed-muted font-normal">· {it.categoryLabel}</span>
                     </div>
+                    <div className="text-[11px] themed-muted">{it.warehouseName}</div>
                     <div className="text-[11.5px] themed-muted font-mono flex items-center gap-1">
                       {it.qty} ×
                       <input
@@ -439,13 +476,16 @@ export default function BillingTab({
           {customer && (
             <div className="text-[11.5px] themed-muted -mt-1 mb-2.5">
               {customer.creditBalance > 0 ? (
-                <>Claim comes off {customer.name}&apos;s outstanding credit of <b className="font-mono">{inr(customer.creditBalance)}</b>.</>
+                <>
+                  Claim comes off this bill. Up to <b className="font-mono">{inr(claimable)}</b> of {customer.name}&apos;s outstanding credit is used first; any extra is a defect / extra discount on this invoice only.
+                </>
               ) : customer.creditBalance < 0 ? (
-                <>Claim uses {customer.name}&apos;s advance of <b className="font-mono">{inr(-customer.creditBalance)}</b>.</>
+                <>
+                  Claim comes off this bill. Up to <b className="font-mono">{inr(claimable)}</b> of {customer.name}&apos;s advance is used first; any extra is a defect / extra discount on this invoice only.
+                </>
               ) : (
-                "Claim needs existing credit or advance on this customer."
+                "Claim comes off this bill (defect or extra discount). This customer has no credit or advance, so the ledger is unchanged."
               )}
-              {claimN > claimable && <span className="text-red-500"> Entered claim exceeds the ledger amount ({inr(claimable)}).</span>}
             </div>
           )}
 
@@ -487,13 +527,18 @@ export default function BillingTab({
           >
             {balance > 0 && <span>Balance due — <b className="font-mono">{inr(balance)}</b> is this bill&apos;s credit.</span>}
             {balance < 0 && <span>Overpaid by <b className="font-mono">{inr(-balance)}</b> — recorded as advance.</span>}
-            {balance === 0 && claimN > 0 && <span>Bill paid. Claim uses {inr(claimN)} from this customer&apos;s ledger.</span>}
+            {balance === 0 && claimN > 0 && claimable > 0 && (
+              <span>Bill paid. {inr(Math.min(claimN, claimable))} comes off the ledger{claimN > claimable ? `; ${inr(claimN - claimable)} is this bill only` : ""}.</span>
+            )}
+            {balance === 0 && claimN > 0 && claimable === 0 && (
+              <span>Bill paid. Claim of {inr(claimN)} is a defect / extra discount on this bill only.</span>
+            )}
             {balance === 0 && claimN === 0 && <span>Fully paid — no credit change.</span>}
           </div>
 
           <button
             className="btn btn-primary w-full mt-3.5 py-2.5"
-            disabled={!customer || cart.length === 0 || pending || claimN > claimable}
+            disabled={!customer || cart.length === 0 || pending}
             onClick={submitBill}
           >
             Complete bill & generate print copy

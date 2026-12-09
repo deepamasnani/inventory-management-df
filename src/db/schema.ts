@@ -68,11 +68,13 @@ export const billItems = pgTable("bill_items", {
   id: serial("id").primaryKey(),
   billId: integer("bill_id").notNull().references(() => bills.id, { onDelete: "cascade" }),
   skuCategoryId: integer("sku_category_id").references(() => skuCategories.id, { onDelete: "set null" }),
+  warehouseId: integer("warehouse_id").references(() => warehouses.id, { onDelete: "set null" }),
+  warehouseName: text("warehouse_name").notNull().default(""),
   skuName: text("sku_name").notNull(),
   brand: text("brand").notNull(),
   categoryLabel: text("category_label").notNull(),
   qty: integer("qty").notNull(),
-  price: integer("price").notNull(),
+  price: real("price").notNull(),
   subtotal: integer("subtotal").notNull(),
 });
 

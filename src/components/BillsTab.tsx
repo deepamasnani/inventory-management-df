@@ -42,6 +42,7 @@ type BillItem = {
   skuName: string;
   brand: string;
   categoryLabel: string;
+  warehouseName?: string | null;
   qty: number;
   price: number;
   subtotal: number;
@@ -247,7 +248,10 @@ export default function BillsTab({
             <tbody>
               {openItems.map((it, i) => (
                 <tr key={i}>
-                  <td className="p-2 text-sm border-b border-stone-100">{it.brand} {it.skuName}</td>
+                  <td className="p-2 text-sm border-b border-stone-100">
+                    {it.brand} {it.skuName}
+                    {it.warehouseName ? <div className="text-[11px] themed-muted">{it.warehouseName}</div> : null}
+                  </td>
                   <td className="p-2 text-sm themed-muted">{it.categoryLabel}</td>
                   <td className="p-2 text-sm border-b border-stone-100 text-center">{it.qty}</td>
                   <td className="p-2 text-sm border-b border-stone-100 text-right font-mono">{inr(it.price)}</td>
